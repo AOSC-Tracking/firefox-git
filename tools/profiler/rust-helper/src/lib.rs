@@ -12,8 +12,14 @@ mod jit_unwind_info;
 
 #[cfg(feature = "parse_elf")]
 use memmap2::MmapOptions;
+#[cfg(all(feature = "parse_elf", not(target_os = "android")))]
+use object::read::{NativeFile, Object};
 #[cfg(feature = "parse_elf")]
 use std::fs::File;
+#[cfg(all(feature = "parse_elf", not(target_os = "android")))]
+use std::ops::Deref;
+#[cfg(all(feature = "parse_elf", not(target_os = "android")))]
+use std::path::Path;
 
 use compact_symbol_table::CompactSymbolTable;
 use rustc_demangle::try_demangle;
@@ -220,6 +226,38 @@ pub unsafe extern "C" fn profiler_unwind_walk_stack_riscv64_loongarch64_mips64(
     };
 }
 
+#[cfg(all(feature = "parse_elf", not(target_os = "android")))]
+const GLOBAL_DEBUG_DIR: &str = "/usr/lib/debug";
+
+#[cfg(all(feature = "parse_elf", not(target_os = "android")))]
+fn get_compact_symbol_table_from_debug_info(
+    buffer: &[u8],
+    breakpad_id: Option<&str>,
+) -> Option<CompactSymbolTable> {
+    let build_id = NativeFile::parse(buffer)
+        .ok()
+        .and_then(|f| f.build_id().ok().flatten())
+        .map(|id| id.to_vec())
+        .filter(|id| id.len() >= 3)?;
+    let hex: String = build_id.iter().map(|b| format!("{b:02x}")).collect();
+    let path = Path::new(GLOBAL_DEBUG_DIR)
+        .join(".build-id")
+        .join(&hex[0..2])
+        .join(format!("{}.debug", &hex[2..]));
+
+    let file = File::open(&path).ok()?;
+    let debug_buffer = unsafe { MmapOptions::new().map(&file).ok()? };
+
+    if !NativeFile::parse(debug_buffer.deref())
+        .ok()
+        .and_then(|f| f.build_id().ok().flatten())
+        .is_some_and(|symbol_build_id| symbol_build_id == build_id)
+    {
+        return None;
+    }
+    elf::get_compact_symbol_table(&debug_buffer, breakpad_id)
+}
+
 #[cfg(feature = "parse_elf")]
 pub fn get_compact_symbol_table_from_file(
     debug_path: &str,
@@ -227,7 +265,14 @@ pub fn get_compact_symbol_table_from_file(
 ) -> Option<CompactSymbolTable> {
     let file = File::open(debug_path).ok()?;
     let buffer = unsafe { MmapOptions::new().map(&file).ok()? };
-    elf::get_compact_symbol_table(&buffer, breakpad_id)
+    let own_table = elf::get_compact_symbol_table(&buffer, breakpad_id);
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(debug_info_table) = get_compact_symbol_table_from_debug_info(&buffer, breakpad_id) {
+            return Some(debug_info_table);
+        }
+    }
+    own_table
 }
 
 #[cfg(not(feature = "parse_elf"))]
